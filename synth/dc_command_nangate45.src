@@ -1,0 +1,677 @@
+# =============================================================================
+# AES-128 Encrypt + Decrypt | Synopsys DC L-2016.03-SP1
+# Nangate45 (teacher's ICC lab kit) | Typical | 10 ns default
+# Based on the previously successful simplified dc_command.src.
+# Run: bash run_synth_nangate45.sh from AES/synth
+# Never auto-select another library; keep GSCL45NM baseline untouched.
+# =============================================================================
+proc env_or_default {name default_value} {
+    if {[info exists ::env($name)] && $::env($name) ne ""} {
+        return $::env($name)
+    }
+    return $default_value
+}
+proc fatal {message} {
+    puts stderr "ERROR: $message"
+    exit 2
+}
+set SCRIPT_DIR [file dirname [file normalize [info script]]]
+set PROJECT_ROOT [file normalize [file join $SCRIPT_DIR ..]]
+set RESULTS_ROOT [file normalize [env_or_default NANGATE_RESULTS_ROOT $SCRIPT_DIR]]
+set REPORT_DIR [file join $RESULTS_ROOT reports_nangate45]
+set OUTPUT_DIR [file join $RESULTS_ROOT outputs_nangate45]
+# Protect previous Nangate45 results when invoked directly. The launcher archives them.
+foreach dir [list $REPORT_DIR $OUTPUT_DIR] {
+    if {[file isdirectory $dir] && [llength [glob -nocomplain -directory $dir *]] > 0} {
+        fatal "Nonempty run directory: $dir. Use run_synth_nangate45.sh to archive it."
+    }
+    file mkdir $dir
+}
+set DEFAULT_WORK_DIR [file join $::env(HOME) aes_dc_build_nangate45 [format "%s_%s" [clock format [clock seconds] -format %Y%m%d_%H%M%S] [pid]] work]
+set WORK_DIR [file normalize [env_or_default NANGATE_WORK_DIR $DEFAULT_WORK_DIR]]
+file mkdir $WORK_DIR
+if {[llength [glob -nocomplain -directory $WORK_DIR *]] > 0} { fatal "WORK is not empty: $WORK_DIR" }
+define_design_lib WORK -path $WORK_DIR
+
+# Exact logical library from the same archive used by ICC on the other VM.
+set LIB_SOURCE [file join $PROJECT_ROOT layout lib icc_lab logical_lib NangateOpenCellLibrary_typical.db]
+if {![file isfile $LIB_SOURCE] || ![file readable $LIB_SOURCE] || [file size $LIB_SOURCE] < 1024} {
+    fatal "Missing/unreadable Nangate45 library: $LIB_SOURCE"
+}
+# Native Linux copy avoids reading large .db files over HGFS during compile.
+set LIB_DB [file join [file dirname $WORK_DIR] NangateOpenCellLibrary_typical.db]
+file copy -force $LIB_SOURCE $LIB_DB
+set LIB_NAME NangateOpenCellLibrary_typ
+set SVF_NATIVE [file join [file dirname $WORK_DIR] aes_top_synth.svf]
+set_svf $SVF_NATIVE
+set_app_var search_path [concat [list $PROJECT_ROOT [file dirname $LIB_DB] [file join $PROJECT_ROOT encrypt key128] [file join $PROJECT_ROOT decrypt key128]] $search_path]
+set_app_var target_library [list $LIB_DB]
+set_app_var link_library [concat [list *] $target_library]
+if {[catch {read_db $LIB_DB} msg]} { fatal "Cannot read Nangate45 DB: $msg" }
+if {[sizeof_collection [get_libs -quiet $LIB_NAME]] != 1} {
+    fatal "Expected logical library $LIB_NAME was not loaded"
+}
+puts "INFO: Nangate45 source: $LIB_SOURCE"
+puts "INFO: Nangate45 local copy: $LIB_DB"
+redirect -file [file join $REPORT_DIR libraries_loaded.rpt] { list_libs }
+# DC's report_lib prints Time Unit and Capacitive Load Unit. Fail early rather
+# than guessing units or silently changing the physical I/O constraints.
+if {[catch {redirect -variable LIB_REPORT {report_lib $LIB_NAME}} msg]} {
+    fatal "report_lib failed: $msg"
+}
+set units_fh [open [file join $REPORT_DIR library_units.rpt] w]
+puts $units_fh "Source: $LIB_SOURCE"
+puts $units_fh "Local: $LIB_DB"
+if {![catch {exec sha256sum $LIB_SOURCE $LIB_DB} sums]} { puts $units_fh $sums }
+# Keep the unit lines, not a full library report.
+foreach line [split $LIB_REPORT "\n"] {
+    if {[regexp -nocase {Time Unit|Capacitive Load Unit|Voltage Unit|Operating Conditions|Nominal} $line]} { puts $units_fh $line }
+}
+if {![regexp -nocase {Time Unit[[:space:]]*:[[:space:]]*([0-9]+(?:\.[0-9]+)?)[[:space:]]*ns} $LIB_REPORT -> time_scale] || $time_scale != 1.0} {
+    close $units_fh
+    fatal "Expected library time unit 1 ns; see library_units.rpt"
+}
+if {![regexp -nocase {Capacitive Load Unit[[:space:]]*:[[:space:]]*([0-9]+(?:\.[0-9]+)?)[[:space:]]*(ff|pf|nf)} $LIB_REPORT -> cap_scale cap_symbol]} {
+    close $units_fh
+    fatal "Could not determine library capacitance unit; see library_units.rpt"
+}
+switch -nocase -- $cap_symbol {
+    ff { set CAP_UNIT_FF $cap_scale }
+    pf { set CAP_UNIT_FF [expr {$cap_scale * 1000.0}] }
+    nf { set CAP_UNIT_FF [expr {$cap_scale * 1000000.0}] }
+    default { fatal "Unsupported capacitance unit $cap_symbol" }
+}
+if {$CAP_UNIT_FF <= 0} { fatal "Invalid capacitance unit" }
+puts $units_fh "Parsed time unit: $time_scale ns"
+puts $units_fh "Parsed capacitance unit: $CAP_UNIT_FF fF per library unit"
+close $units_fh
+puts "INFO: Library time unit = $time_scale ns; capacitance unit = $CAP_UNIT_FF fF"
+
+# =============================================================================
+# Design configuration
+# =============================================================================
+
+set DESIGN_NAME "aes_top"
+
+
+# Default:
+#     10 ns = 100 MHz
+
+set CLOCK_PERIOD_NS \
+    [expr {
+        double(
+            [env_or_default CLOCK_PERIOD_NS "10.000"]
+        )
+    }]
+
+
+set CLOCK_UNCERTAINTY_NS \
+    [expr {
+        double(
+            [env_or_default CLOCK_UNCERTAINTY_NS "0.050"]
+        )
+    }]
+
+
+set IO_DELAY_FRAC \
+    [expr {
+        double(
+            [env_or_default IO_DELAY_FRAC "0.20"]
+        )
+    }]
+
+
+set INPUT_TRANSITION_NS \
+    [expr {
+        double(
+            [env_or_default INPUT_TRANSITION_NS "0.100"]
+        )
+    }]
+
+
+# The previous GSCL45NM SDC declares pF and set_load 0.05.
+# Preserve the physical load (50 fF), converting to the target library unit.
+set OUTPUT_LOAD_PF [expr {double([env_or_default OUTPUT_LOAD_PF "0.050"])}]
+if {$OUTPUT_LOAD_PF < 0} { fatal "OUTPUT_LOAD_PF must be nonnegative" }
+set OUTPUT_LOAD [expr {$OUTPUT_LOAD_PF * 1000.0 / $CAP_UNIT_FF}]
+
+
+set IO_DELAY_NS \
+    [expr {
+        $CLOCK_PERIOD_NS * $IO_DELAY_FRAC
+    }]
+
+
+set CLOCK_FREQ_MHZ \
+    [expr {
+        1000.0 / $CLOCK_PERIOD_NS
+    }]
+
+
+puts ""
+puts "======================================================================"
+puts " AES-128 DESIGN COMPILER SYNTHESIS"
+puts "======================================================================"
+puts " Project root          : $PROJECT_ROOT"
+puts " Top                   : $DESIGN_NAME"
+puts " Technology            : 45 nm"
+puts " Target library        : $LIB_DB"
+puts " WORK database         : $WORK_DIR"
+puts " Clock period          : $CLOCK_PERIOD_NS ns"
+puts " Clock frequency       : $CLOCK_FREQ_MHZ MHz"
+puts " Clock uncertainty     : $CLOCK_UNCERTAINTY_NS ns"
+puts " Input/output delay    : $IO_DELAY_NS ns"
+puts " Output load           : $OUTPUT_LOAD_PF pF ($OUTPUT_LOAD library units)"
+puts "======================================================================"
+
+
+# =============================================================================
+# RTL source list
+#
+# AES-128 only.
+# No testbench / UVM / AES-192 / AES-256.
+# =============================================================================
+
+set RTL_RELATIVE_FILES [list \
+    "decrypt/key128/add_round_key.sv" \
+    "decrypt/key128/aes_decrypt_128.sv" \
+    "decrypt/key128/expand_single_round.sv" \
+    "decrypt/key128/imix_single_col.sv" \
+    "decrypt/key128/inv_mix_columns.sv" \
+    "decrypt/key128/inv_rotate_word.sv" \
+    "decrypt/key128/inv_sbox.sv" \
+    "decrypt/key128/inv_shift_rows.sv" \
+    "decrypt/key128/inv_sub_bytes.sv" \
+    "decrypt/key128/key_expansion.sv" \
+    "decrypt/key128/poly_mul.sv" \
+    "decrypt/key128/poly_shift.sv" \
+    "decrypt/key128/rcon.sv" \
+    "decrypt/key128/rotate_word.sv" \
+    "decrypt/key128/sbox.sv" \
+    "decrypt/key128/single_round.sv" \
+    "encrypt/key128/add_round_key.sv" \
+    "encrypt/key128/aes_encrypt_128.sv" \
+    "encrypt/key128/expand_single_round.sv" \
+    "encrypt/key128/gmix_column.sv" \
+    "encrypt/key128/key_expansion.sv" \
+    "encrypt/key128/mix_columns.sv" \
+    "encrypt/key128/rcon.sv" \
+    "encrypt/key128/rotate_word.sv" \
+    "encrypt/key128/sbox.sv" \
+    "encrypt/key128/shift_rows.sv" \
+    "encrypt/key128/single_round.sv" \
+    "encrypt/key128/sub_bytes.sv" \
+    "aes_top.sv" \
+]
+
+
+set RTL_FILES [list]
+
+set missing_rtl 0
+
+
+foreach rel $RTL_RELATIVE_FILES {
+
+    set src \
+        [file normalize \
+            [file join $PROJECT_ROOT $rel]]
+
+    if {![file exists $src]} {
+
+        puts stderr \
+            "ERROR: Missing RTL file: $src"
+
+        set missing_rtl 1
+
+    } else {
+
+        lappend RTL_FILES $src
+    }
+}
+
+
+if {$missing_rtl} {
+
+    puts stderr ""
+    puts stderr "ERROR: One or more AES RTL files are missing."
+
+    exit 3
+}
+
+
+# =============================================================================
+# Analyze
+# =============================================================================
+
+puts ""
+puts "INFO: Analyzing [llength $RTL_FILES] SystemVerilog files..."
+
+
+if {[catch {
+
+    analyze \
+        -format sverilog \
+        -define SYNTHESIS \
+        $RTL_FILES
+
+} ANALYZE_ERR]} {
+
+    puts stderr ""
+    puts stderr "ERROR: analyze failed:"
+    puts stderr $ANALYZE_ERR
+
+    exit 4
+}
+
+
+# =============================================================================
+# Elaborate
+# =============================================================================
+
+puts ""
+puts "INFO: Elaborating $DESIGN_NAME..."
+
+
+if {[catch {
+
+    elaborate $DESIGN_NAME
+
+} ELAB_ERR]} {
+
+    puts stderr ""
+    puts stderr "ERROR: elaborate failed:"
+    puts stderr $ELAB_ERR
+
+    exit 5
+}
+
+
+current_design $DESIGN_NAME
+
+
+# =============================================================================
+# Link
+# =============================================================================
+
+puts ""
+puts "INFO: Linking design..."
+
+
+if {[catch {
+    set link_ok [link]
+    if {$link_ok eq "0"} { error "link returned 0" }
+} LINK_ERR]} {
+
+    puts stderr ""
+    puts stderr "ERROR: link failed:"
+    puts stderr $LINK_ERR
+
+    exit 6
+}
+
+
+catch {
+    uniquify
+}
+
+
+check_design \
+    > [file join \
+        $REPORT_DIR \
+        "check_design_precompile.rpt"]
+
+
+# =============================================================================
+# Timing constraints
+# =============================================================================
+
+puts ""
+puts "INFO: Applying timing constraints..."
+
+
+create_clock \
+    -name clk \
+    -period $CLOCK_PERIOD_NS \
+    [get_ports clk]
+
+
+set_clock_uncertainty \
+    $CLOCK_UNCERTAINTY_NS \
+    [get_clocks clk]
+
+
+set DATA_INPUTS \
+    [remove_from_collection \
+        [all_inputs] \
+        [get_ports {clk rst_n}]]
+
+
+set_input_delay \
+    $IO_DELAY_NS \
+    -clock clk \
+    $DATA_INPUTS
+
+
+set_output_delay \
+    $IO_DELAY_NS \
+    -clock clk \
+    [all_outputs]
+
+
+set_input_transition \
+    $INPUT_TRANSITION_NS \
+    $DATA_INPUTS
+
+
+set_load \
+    $OUTPUT_LOAD \
+    [all_outputs]
+
+
+# rst_n = asynchronous active-low reset
+set_false_path \
+    -from [get_ports rst_n]
+
+
+check_timing \
+    > [file join \
+        $REPORT_DIR \
+        "check_timing_precompile.rpt"]
+
+
+# =============================================================================
+# Timing-oriented synthesis
+# =============================================================================
+
+puts ""
+puts "INFO: Starting synthesis..."
+
+
+set USED_COMPILE_ULTRA 0
+
+
+# Optimize paths around critical path
+catch {
+    set_critical_range \
+        0.5 \
+        [current_design]
+}
+
+
+# -----------------------------------------------------------------------------
+# compile_ultra
+#
+# NOTE:
+# DC L-2016.03-SP1 ignored -timing_high_effort_script in the previous run,
+# therefore use normal compile_ultra here.
+# -----------------------------------------------------------------------------
+
+if {[llength [info commands compile_ultra]] > 0} {
+
+    puts ""
+    puts "INFO: Running compile_ultra..."
+
+
+    if {[catch {
+
+        set compile_result [compile_ultra]
+        if {$compile_result eq "0"} { error "compile_ultra returned 0" }
+
+    } ULTRA_ERR]} {
+
+        puts ""
+        puts "WARNING: compile_ultra failed:"
+        puts $ULTRA_ERR
+
+    } else {
+
+        set USED_COMPILE_ULTRA 1
+    }
+}
+
+
+# -----------------------------------------------------------------------------
+# Fallback classic compile
+# -----------------------------------------------------------------------------
+
+if {!$USED_COMPILE_ULTRA} {
+
+    puts ""
+    puts "INFO: Falling back to classic high-effort compile..."
+
+
+    if {[catch {
+
+        set compile_result [compile -map_effort high -area_effort high]
+        if {$compile_result eq "0"} { error "compile returned 0" }
+
+    } COMPILE_ERR]} {
+
+        puts stderr ""
+        puts stderr "ERROR: compile failed:"
+        puts stderr $COMPILE_ERR
+
+        exit 7
+    }
+}
+
+
+# =============================================================================
+# Netlist cleanup
+# =============================================================================
+
+catch {
+
+    set_fix_multiple_port_nets \
+        -all \
+        -buffer_constants \
+        [get_designs *]
+}
+
+
+catch {
+
+    change_names \
+        -rules verilog \
+        -hierarchy
+}
+
+
+# =============================================================================
+# Post-synthesis checks
+# =============================================================================
+
+redirect -file [file join $REPORT_DIR "check_design_postcompile.rpt"] {
+    set post_check [check_design]
+    puts "check_design return: $post_check"
+}
+if {$post_check eq "0"} { fatal "Postcompile check_design returned 0; inspect report" }
+
+
+check_timing \
+    > [file join \
+        $REPORT_DIR \
+        "check_timing_postcompile.rpt"]
+
+
+# =============================================================================
+# Reports
+# =============================================================================
+
+puts ""
+puts "INFO: Writing reports..."
+
+
+# -----------------------------------------------------------------------------
+# Area
+# -----------------------------------------------------------------------------
+
+report_area \
+    -hierarchy \
+    > [file join \
+        $REPORT_DIR \
+        "report.area"]
+
+
+# -----------------------------------------------------------------------------
+# Essential timing reports: setup and hold only.
+# Keep full timing paths and slack; omit capacitance/transition/net columns.
+# -----------------------------------------------------------------------------
+
+report_timing -delay_type max -max_paths 20 \
+    > [file join $REPORT_DIR "report.timing_setup"]
+
+report_timing -delay_type min -max_paths 20 \
+    > [file join $REPORT_DIR "report.timing_hold"]
+
+# Dedicated electrical DRC (max capacitance, transition, fanout) reports
+# are not generated by default for the TKVMS coursework. This is a reporting
+# decision only: DC continues to enforce the original library/SDC constraints.
+# Native tool messages may still show violations; they are not suppressed.
+
+# Optional full QoR report (can include electrical DRC summary).
+if {[env_or_default REPORT_QOR 0] eq "1"} {
+    report_qor > [file join $REPORT_DIR "report.qor"]
+}
+
+# =============================================================================
+# Output files
+# =============================================================================
+
+puts ""
+puts "INFO: Writing synthesized outputs..."
+
+
+# -----------------------------------------------------------------------------
+# DDC
+# -----------------------------------------------------------------------------
+
+write \
+    -format ddc \
+    -hierarchy \
+    -output \
+    [file join \
+        $OUTPUT_DIR \
+        "aes_top_synth.ddc"]
+
+
+# -----------------------------------------------------------------------------
+# Gate-level Verilog
+# -----------------------------------------------------------------------------
+
+write \
+    -format verilog \
+    -hierarchy \
+    -output \
+    [file join \
+        $OUTPUT_DIR \
+        "aes_top_synth.netlist.v"]
+
+
+# -----------------------------------------------------------------------------
+# SDC
+# -----------------------------------------------------------------------------
+
+write_sdc \
+    [file join \
+        $OUTPUT_DIR \
+        "aes_top_synth.sdc"]
+
+
+# -----------------------------------------------------------------------------
+# SDF
+# -----------------------------------------------------------------------------
+
+if {[llength [info commands write_sdf]] > 0} {
+
+    if {[catch {
+
+        write_sdf \
+            [file join \
+                $OUTPUT_DIR \
+                "aes_top_synth.sdf"]
+
+    } SDF_ERR]} {
+
+        puts ""
+        puts "WARNING: write_sdf failed:"
+        puts $SDF_ERR
+    }
+}
+
+
+# Close guidance before copying; keep the native working copy for debugging.
+set_svf -off
+if {![file isfile $SVF_NATIVE] || [file size $SVF_NATIVE] == 0} {
+    fatal "Missing/empty SVF: $SVF_NATIVE"
+}
+file copy -force $SVF_NATIVE [file join $OUTPUT_DIR "aes_top_synth.svf"]
+foreach name {aes_top_synth.ddc aes_top_synth.netlist.v aes_top_synth.sdc aes_top_synth.sdf aes_top_synth.svf} {
+    set path [file join $OUTPUT_DIR $name]
+    if {![file isfile $path] || [file size $path] == 0} {
+        fatal "Missing/empty synthesis output: $path"
+    }
+}
+
+# Estimate power after exporting the mapped artifacts. No SAIF/VCD is applied.
+set POWER_ENABLED [expr {[env_or_default REPORT_POWER 1] eq "1"}]
+if {$POWER_ENABLED} {
+    set power_report [file join $REPORT_DIR report.power]
+    puts "INFO: Writing vectorless synthesis power estimate to $power_report"
+    if {[catch {set power_status [report_power > $power_report]} power_error]} {
+        fatal "report_power failed: $power_error"
+    }
+    if {$power_status eq "0" || ![file isfile $power_report] || [file size $power_report] == 0} {
+        fatal "Missing or failed synthesis power report: $power_report"
+    }
+}
+
+# =============================================================================
+# Final status
+# =============================================================================
+
+if {$USED_COMPILE_ULTRA} {
+
+    set SYNTH_ENGINE "compile_ultra"
+
+} else {
+
+    set SYNTH_ENGINE "compile"
+}
+
+
+puts ""
+puts "======================================================================"
+puts " SYNTHESIS COMPLETED - REVIEW TIMING AND DESIGN CHECKS"
+puts "======================================================================"
+puts " Top        : $DESIGN_NAME"
+puts " Technology : 45 nm"
+puts " Engine     : $SYNTH_ENGINE"
+puts " Library    : $LIB_DB"
+puts " Period     : $CLOCK_PERIOD_NS ns"
+puts " Frequency  : $CLOCK_FREQ_MHZ MHz"
+puts " Reports    : $REPORT_DIR"
+puts " Outputs    : $OUTPUT_DIR"
+puts ""
+puts " Essential reports:"
+puts "   libraries_loaded.rpt"
+puts "   check_design_precompile.rpt"
+puts "   check_timing_precompile.rpt"
+puts "   check_design_postcompile.rpt"
+puts "   check_timing_postcompile.rpt"
+puts "   report.area"
+puts "   report.timing_setup"
+puts "   report.timing_hold"
+if {$POWER_ENABLED} {puts "   report.power (vectorless estimate)"}
+puts " Optional QoR report: REPORT_QOR=1"
+puts " TKVMS: review setup/hold and design integrity before handoff."
+puts " Electrical/leakage constraints are unchanged; no sign-off claim."
+puts " GSCL45NM baseline directories remain untouched."
+puts " SVF: [file join $OUTPUT_DIR aes_top_synth.svf]"
+set done [open [file join $OUTPUT_DIR synthesis.done] w]
+puts $done "NANGATE45_SYNTHESIS_COMPLETED_REVIEW_REPORTS"
+close $done
+puts "======================================================================"
+
+
+quit

@@ -1,0 +1,1075 @@
+# =============================================================================
+# Synopsys Design Compiler synthesis script
+# Project : AES-128 combined runtime Encrypt / Decrypt
+# Top     : aes_top
+#
+# Purpose:
+#   - Automatically search for a real 45nm standard-cell .db library
+#   - Prefer TT / Typical corner
+#   - NEVER silently fall back to lsi_10k / gtech / sample libraries
+#   - Synthesize AES-128
+#   - Optimize primarily for timing
+#   - Generate essential TKVMS timing, area and design-check reports
+#   - Optional QoR / power reports: REPORT_QOR=1 / REPORT_POWER=1
+#   - No dedicated electrical-violation reports in the default flow
+#   - No changes to synthesis constraints or optimization
+#
+# Expected project layout:
+#
+#   AES/
+#   ├── aes_top.sv
+#   ├── encrypt/
+#   │   └── key128/
+#   │       └── *.sv
+#   ├── decrypt/
+#   │   └── key128/
+#   │       └── *.sv
+#   └── synth/
+#       └── dc_command.src
+#
+# Run:
+#
+#   cd /mnt/hgfs/VMWARE/AES/synth
+#   mkdir -p logs
+#   dc_shell -f dc_command.src | tee logs/dc_aes_pdk45.log
+#
+# Default clock:
+#   10 ns = 100 MHz
+# =============================================================================
+
+
+# =============================================================================
+# Helper
+# =============================================================================
+
+proc env_or_default {name default_value} {
+
+    if {[info exists ::env($name)] &&
+        $::env($name) ne ""} {
+
+        return $::env($name)
+    }
+
+    return $default_value
+}
+
+
+# =============================================================================
+# Project directories
+# =============================================================================
+
+set SCRIPT_DIR \
+    [file dirname [file normalize [info script]]]
+
+set PROJECT_ROOT \
+    [file normalize [file join $SCRIPT_DIR ".."]]
+
+set REPORT_DIR \
+    [file join $SCRIPT_DIR "reports"]
+
+set OUTPUT_DIR \
+    [file join $SCRIPT_DIR "outputs"]
+
+file mkdir $REPORT_DIR
+file mkdir $OUTPUT_DIR
+
+
+# =============================================================================
+# WORK library
+#
+# Keep WORK on native Linux storage instead of VMware HGFS.
+# =============================================================================
+
+set DEFAULT_WORK_DIR \
+    [file join $::env(HOME) "aes_dc_build" "work"]
+
+set WORK_DIR \
+    [file normalize \
+        [env_or_default WORK_DIR $DEFAULT_WORK_DIR]]
+
+file mkdir $WORK_DIR
+
+define_design_lib WORK \
+    -path $WORK_DIR
+
+
+# =============================================================================
+# PDK45 AUTO-DISCOVERY
+#
+# User does NOT need to manually find the library.
+#
+# Priority:
+#   1. LIB_DB if explicitly provided
+#   2. Automatically search machine for 45nm .db
+#   3. Prefer TT / Typical
+#
+# Explicitly reject:
+#   lsi_10k
+#   lsi_9k
+#   lsi_lsc15
+#   gtech
+#   FPGA libraries
+#   tutorial/example/sample libraries
+# =============================================================================
+
+set LIB_DB ""
+set LIB_SOURCE "AUTO_PDK45"
+
+
+# -----------------------------------------------------------------------------
+# Check whether path looks like a 45nm library
+# -----------------------------------------------------------------------------
+
+proc is_pdk45_db {path} {
+
+    set p [string tolower $path]
+
+    foreach bad {
+        lsi_10k
+        lsi_9k
+        lsi_lsc15
+        gtech
+        class_fpga
+        tutorial
+        example
+        dummy
+    } {
+
+        if {[string first $bad $p] >= 0} {
+            return 0
+        }
+    }
+
+
+    foreach tag {
+        45nm
+        pdk45
+        freepdk45
+        nangate
+        nangate45
+        saed45
+        gscl45
+        osu45
+    } {
+
+        if {[string first $tag $p] >= 0} {
+            return 1
+        }
+    }
+
+    return 0
+}
+
+
+# -----------------------------------------------------------------------------
+# Score PDK45 candidates
+#
+# Higher score = preferred.
+# TT / Typical is preferred for baseline synthesis.
+# -----------------------------------------------------------------------------
+
+proc pdk45_score {path} {
+
+    set p [string tolower $path]
+
+    set score 0
+
+
+    # Strong technology hints
+    if {[string first "freepdk45" $p] >= 0} {
+        incr score 150
+    }
+
+    if {[string first "nangate" $p] >= 0} {
+        incr score 150
+    }
+
+    if {[string first "saed45" $p] >= 0} {
+        incr score 150
+    }
+
+    if {[string first "gscl45" $p] >= 0} {
+        incr score 150
+    }
+
+    if {[string first "pdk45" $p] >= 0} {
+        incr score 100
+    }
+
+    if {[string first "45nm" $p] >= 0} {
+        incr score 100
+    }
+
+
+    # Prefer TT / Typical
+    if {[string first "typical" $p] >= 0} {
+        incr score 1200
+    }
+
+    if {[string first "_tt_" $p] >= 0} {
+        incr score 1200
+    }
+
+    if {[string first "/tt/" $p] >= 0} {
+        incr score 1200
+    }
+
+    if {[string match "*_tt.db" $p]} {
+        incr score 1200
+    }
+
+    if {[string match "*tt.db" $p]} {
+        incr score 1000
+    }
+
+    if {[string first "typ" $p] >= 0} {
+        incr score 800
+    }
+
+
+    # Avoid SS/FF if TT exists
+    if {[string first "_ss_" $p] >= 0} {
+        incr score -200
+    }
+
+    if {[string first "_ff_" $p] >= 0} {
+        incr score -200
+    }
+
+    if {[string first "slow" $p] >= 0} {
+        incr score -200
+    }
+
+    if {[string first "fast" $p] >= 0} {
+        incr score -200
+    }
+
+    return $score
+}
+
+
+# -----------------------------------------------------------------------------
+# Optional user override
+#
+# Normally not required.
+# -----------------------------------------------------------------------------
+
+if {[info exists ::env(LIB_DB)] &&
+    $::env(LIB_DB) ne ""} {
+
+    set USER_LIB \
+        [file normalize $::env(LIB_DB)]
+
+    if {![file exists $USER_LIB]} {
+
+        puts stderr ""
+        puts stderr "============================================================"
+        puts stderr "ERROR: LIB_DB was set but the file does not exist:"
+        puts stderr ""
+        puts stderr "  $USER_LIB"
+        puts stderr "============================================================"
+
+        exit 2
+    }
+
+    set LIB_DB $USER_LIB
+    set LIB_SOURCE "USER_OVERRIDE"
+}
+
+
+# -----------------------------------------------------------------------------
+# Automatic PDK45 search
+# -----------------------------------------------------------------------------
+
+if {$LIB_DB eq ""} {
+
+    set SEARCH_ROOTS [list]
+
+
+    # Environment-defined PDK locations
+    foreach env_name {
+        PDK45_ROOT
+        PDK_ROOT
+        PDK_HOME
+        TECH_HOME
+        SAED_HOME
+    } {
+
+        if {[info exists ::env($env_name)] &&
+            $::env($env_name) ne ""} {
+
+            set root \
+                [file normalize $::env($env_name)]
+
+            if {[file isdirectory $root]} {
+                lappend SEARCH_ROOTS $root
+            }
+        }
+    }
+
+
+    # Common locations
+    foreach root {
+        /home/albert
+        /tools
+        /opt
+        /usr/local
+        /mnt/hgfs/VMWARE
+    } {
+
+        if {[file isdirectory $root]} {
+            lappend SEARCH_ROOTS $root
+        }
+    }
+
+
+    set SEARCH_ROOTS \
+        [lsort -unique $SEARCH_ROOTS]
+
+
+    puts ""
+    puts "======================================================================"
+    puts " AUTO SEARCHING FOR PDK45 STANDARD-CELL LIBRARY"
+    puts "======================================================================"
+
+
+    set PDK45_CANDIDATES [list]
+
+
+    foreach root $SEARCH_ROOTS {
+
+        puts ""
+        puts "INFO: Searching:"
+        puts "  $root"
+
+        set cmd \
+            "find \"$root\" -type f -name '*.db' 2>/dev/null"
+
+        if {[catch {
+            set found_files [exec sh -c $cmd]
+        } FIND_ERR]} {
+
+            continue
+        }
+
+
+        foreach f [split $found_files "\n"] {
+
+            if {$f eq ""} {
+                continue
+            }
+
+            set f [file normalize $f]
+
+            if {[is_pdk45_db $f]} {
+
+                if {[lsearch -exact \
+                        $PDK45_CANDIDATES $f] < 0} {
+
+                    lappend PDK45_CANDIDATES $f
+                }
+            }
+        }
+    }
+
+
+    # -------------------------------------------------------------------------
+    # Show candidates
+    # -------------------------------------------------------------------------
+
+    puts ""
+    puts "======================================================================"
+    puts " PDK45 CANDIDATES"
+    puts "======================================================================"
+
+    if {[llength $PDK45_CANDIDATES] == 0} {
+
+        puts "  <none>"
+
+    } else {
+
+        foreach c $PDK45_CANDIDATES {
+            puts "  $c"
+        }
+    }
+
+    puts "======================================================================"
+
+
+    # -------------------------------------------------------------------------
+    # Select best candidate
+    # -------------------------------------------------------------------------
+
+    set BEST_SCORE -999999
+
+    foreach c $PDK45_CANDIDATES {
+
+        set score \
+            [pdk45_score $c]
+
+        puts "INFO: Candidate score = $score"
+        puts "      $c"
+
+        if {$score > $BEST_SCORE} {
+
+            set BEST_SCORE $score
+            set LIB_DB $c
+        }
+    }
+}
+
+
+# -----------------------------------------------------------------------------
+# No fallback to lsi_10k
+# -----------------------------------------------------------------------------
+
+if {$LIB_DB eq ""} {
+
+    puts stderr ""
+    puts stderr "======================================================================"
+    puts stderr "ERROR: NO PDK45 STANDARD-CELL .db LIBRARY FOUND"
+    puts stderr ""
+    puts stderr "The script intentionally refuses to use:"
+    puts stderr ""
+    puts stderr "  lsi_10k.db"
+    puts stderr "  lsi_9k.db"
+    puts stderr "  lsi_lsc15.db"
+    puts stderr "  gtech.db"
+    puts stderr "  FPGA/sample/tutorial/example libraries"
+    puts stderr ""
+    puts stderr "A real 45nm library must exist somewhere on the machine."
+    puts stderr "======================================================================"
+
+    exit 2
+}
+
+
+# -----------------------------------------------------------------------------
+# Selected technology
+# -----------------------------------------------------------------------------
+
+puts ""
+puts "======================================================================"
+puts " SELECTED PDK45 TARGET LIBRARY"
+puts "======================================================================"
+puts " Technology     : 45 nm"
+puts " Library        : $LIB_DB"
+puts " Selection      : $LIB_SOURCE"
+puts "======================================================================"
+
+
+# -----------------------------------------------------------------------------
+# Verify DC can read selected library
+# -----------------------------------------------------------------------------
+
+if {[catch {
+    read_db $LIB_DB
+} LIB_READ_ERR]} {
+
+    puts stderr ""
+    puts stderr "ERROR: Design Compiler cannot read:"
+    puts stderr ""
+    puts stderr "  $LIB_DB"
+    puts stderr ""
+    puts stderr $LIB_READ_ERR
+
+    exit 2
+}
+
+
+# =============================================================================
+# Library configuration
+# =============================================================================
+
+set_app_var search_path [concat \
+    [list \
+        $PROJECT_ROOT \
+        [file dirname $LIB_DB] \
+        [file join $PROJECT_ROOT "encrypt" "key128"] \
+        [file join $PROJECT_ROOT "decrypt" "key128"] \
+    ] \
+    $search_path \
+]
+
+set_app_var target_library \
+    [list $LIB_DB]
+
+set_app_var link_library \
+    [concat "*" $target_library]
+
+
+redirect \
+    -file [file join $REPORT_DIR "libraries_loaded.rpt"] {
+        list_libs
+}
+
+
+# =============================================================================
+# Design configuration
+# =============================================================================
+
+set DESIGN_NAME "aes_top"
+
+
+# Default:
+#     10 ns = 100 MHz
+
+set CLOCK_PERIOD_NS \
+    [expr {
+        double(
+            [env_or_default CLOCK_PERIOD_NS "10.000"]
+        )
+    }]
+
+
+set CLOCK_UNCERTAINTY_NS \
+    [expr {
+        double(
+            [env_or_default CLOCK_UNCERTAINTY_NS "0.050"]
+        )
+    }]
+
+
+set IO_DELAY_FRAC \
+    [expr {
+        double(
+            [env_or_default IO_DELAY_FRAC "0.20"]
+        )
+    }]
+
+
+set INPUT_TRANSITION_NS \
+    [expr {
+        double(
+            [env_or_default INPUT_TRANSITION_NS "0.100"]
+        )
+    }]
+
+
+set OUTPUT_LOAD \
+    [expr {
+        double(
+            [env_or_default OUTPUT_LOAD "0.050"]
+        )
+    }]
+
+
+set IO_DELAY_NS \
+    [expr {
+        $CLOCK_PERIOD_NS * $IO_DELAY_FRAC
+    }]
+
+
+set CLOCK_FREQ_MHZ \
+    [expr {
+        1000.0 / $CLOCK_PERIOD_NS
+    }]
+
+
+puts ""
+puts "======================================================================"
+puts " AES-128 DESIGN COMPILER SYNTHESIS"
+puts "======================================================================"
+puts " Project root          : $PROJECT_ROOT"
+puts " Top                   : $DESIGN_NAME"
+puts " Technology            : 45 nm"
+puts " Target library        : $LIB_DB"
+puts " WORK database         : $WORK_DIR"
+puts " Clock period          : $CLOCK_PERIOD_NS ns"
+puts " Clock frequency       : $CLOCK_FREQ_MHZ MHz"
+puts " Clock uncertainty     : $CLOCK_UNCERTAINTY_NS ns"
+puts " Input/output delay    : $IO_DELAY_NS ns"
+puts "======================================================================"
+
+
+# =============================================================================
+# RTL source list
+#
+# AES-128 only.
+# No testbench / UVM / AES-192 / AES-256.
+# =============================================================================
+
+set RTL_RELATIVE_FILES [list \
+    "decrypt/key128/add_round_key.sv" \
+    "decrypt/key128/aes_decrypt_128.sv" \
+    "decrypt/key128/expand_single_round.sv" \
+    "decrypt/key128/imix_single_col.sv" \
+    "decrypt/key128/inv_mix_columns.sv" \
+    "decrypt/key128/inv_rotate_word.sv" \
+    "decrypt/key128/inv_sbox.sv" \
+    "decrypt/key128/inv_shift_rows.sv" \
+    "decrypt/key128/inv_sub_bytes.sv" \
+    "decrypt/key128/key_expansion.sv" \
+    "decrypt/key128/poly_mul.sv" \
+    "decrypt/key128/poly_shift.sv" \
+    "decrypt/key128/rcon.sv" \
+    "decrypt/key128/rotate_word.sv" \
+    "decrypt/key128/sbox.sv" \
+    "decrypt/key128/single_round.sv" \
+    "encrypt/key128/add_round_key.sv" \
+    "encrypt/key128/aes_encrypt_128.sv" \
+    "encrypt/key128/expand_single_round.sv" \
+    "encrypt/key128/gmix_column.sv" \
+    "encrypt/key128/key_expansion.sv" \
+    "encrypt/key128/mix_columns.sv" \
+    "encrypt/key128/rcon.sv" \
+    "encrypt/key128/rotate_word.sv" \
+    "encrypt/key128/sbox.sv" \
+    "encrypt/key128/shift_rows.sv" \
+    "encrypt/key128/single_round.sv" \
+    "encrypt/key128/sub_bytes.sv" \
+    "aes_top.sv" \
+]
+
+
+set RTL_FILES [list]
+
+set missing_rtl 0
+
+
+foreach rel $RTL_RELATIVE_FILES {
+
+    set src \
+        [file normalize \
+            [file join $PROJECT_ROOT $rel]]
+
+    if {![file exists $src]} {
+
+        puts stderr \
+            "ERROR: Missing RTL file: $src"
+
+        set missing_rtl 1
+
+    } else {
+
+        lappend RTL_FILES $src
+    }
+}
+
+
+if {$missing_rtl} {
+
+    puts stderr ""
+    puts stderr "ERROR: One or more AES RTL files are missing."
+
+    exit 3
+}
+
+
+# =============================================================================
+# Analyze
+# =============================================================================
+
+puts ""
+puts "INFO: Analyzing [llength $RTL_FILES] SystemVerilog files..."
+
+
+if {[catch {
+
+    analyze \
+        -format sverilog \
+        -define SYNTHESIS \
+        $RTL_FILES
+
+} ANALYZE_ERR]} {
+
+    puts stderr ""
+    puts stderr "ERROR: analyze failed:"
+    puts stderr $ANALYZE_ERR
+
+    exit 4
+}
+
+
+# =============================================================================
+# Elaborate
+# =============================================================================
+
+puts ""
+puts "INFO: Elaborating $DESIGN_NAME..."
+
+
+if {[catch {
+
+    elaborate $DESIGN_NAME
+
+} ELAB_ERR]} {
+
+    puts stderr ""
+    puts stderr "ERROR: elaborate failed:"
+    puts stderr $ELAB_ERR
+
+    exit 5
+}
+
+
+current_design $DESIGN_NAME
+
+
+# =============================================================================
+# Link
+# =============================================================================
+
+puts ""
+puts "INFO: Linking design..."
+
+
+if {[catch {
+    link
+} LINK_ERR]} {
+
+    puts stderr ""
+    puts stderr "ERROR: link failed:"
+    puts stderr $LINK_ERR
+
+    exit 6
+}
+
+
+catch {
+    uniquify
+}
+
+
+check_design \
+    > [file join \
+        $REPORT_DIR \
+        "check_design_precompile.rpt"]
+
+
+# =============================================================================
+# Timing constraints
+# =============================================================================
+
+puts ""
+puts "INFO: Applying timing constraints..."
+
+
+create_clock \
+    -name clk \
+    -period $CLOCK_PERIOD_NS \
+    [get_ports clk]
+
+
+set_clock_uncertainty \
+    $CLOCK_UNCERTAINTY_NS \
+    [get_clocks clk]
+
+
+set DATA_INPUTS \
+    [remove_from_collection \
+        [all_inputs] \
+        [get_ports {clk rst_n}]]
+
+
+set_input_delay \
+    $IO_DELAY_NS \
+    -clock clk \
+    $DATA_INPUTS
+
+
+set_output_delay \
+    $IO_DELAY_NS \
+    -clock clk \
+    [all_outputs]
+
+
+set_input_transition \
+    $INPUT_TRANSITION_NS \
+    $DATA_INPUTS
+
+
+set_load \
+    $OUTPUT_LOAD \
+    [all_outputs]
+
+
+# rst_n = asynchronous active-low reset
+set_false_path \
+    -from [get_ports rst_n]
+
+
+check_timing \
+    > [file join \
+        $REPORT_DIR \
+        "check_timing_precompile.rpt"]
+
+
+# =============================================================================
+# Timing-oriented synthesis
+# =============================================================================
+
+puts ""
+puts "INFO: Starting synthesis..."
+
+
+set USED_COMPILE_ULTRA 0
+
+
+# Optimize paths around critical path
+catch {
+    set_critical_range \
+        0.5 \
+        [current_design]
+}
+
+
+# -----------------------------------------------------------------------------
+# compile_ultra
+#
+# NOTE:
+# DC L-2016.03-SP1 ignored -timing_high_effort_script in the previous run,
+# therefore use normal compile_ultra here.
+# -----------------------------------------------------------------------------
+
+if {[llength [info commands compile_ultra]] > 0} {
+
+    puts ""
+    puts "INFO: Running compile_ultra..."
+
+
+    if {[catch {
+
+        compile_ultra
+
+    } ULTRA_ERR]} {
+
+        puts ""
+        puts "WARNING: compile_ultra failed:"
+        puts $ULTRA_ERR
+
+    } else {
+
+        set USED_COMPILE_ULTRA 1
+    }
+}
+
+
+# -----------------------------------------------------------------------------
+# Fallback classic compile
+# -----------------------------------------------------------------------------
+
+if {!$USED_COMPILE_ULTRA} {
+
+    puts ""
+    puts "INFO: Falling back to classic high-effort compile..."
+
+
+    if {[catch {
+
+        compile \
+            -map_effort high \
+            -area_effort high
+
+    } COMPILE_ERR]} {
+
+        puts stderr ""
+        puts stderr "ERROR: compile failed:"
+        puts stderr $COMPILE_ERR
+
+        exit 7
+    }
+}
+
+
+# =============================================================================
+# Netlist cleanup
+# =============================================================================
+
+catch {
+
+    set_fix_multiple_port_nets \
+        -all \
+        -buffer_constants \
+        [get_designs *]
+}
+
+
+catch {
+
+    change_names \
+        -rules verilog \
+        -hierarchy
+}
+
+
+# =============================================================================
+# Post-synthesis checks
+# =============================================================================
+
+check_design \
+    > [file join \
+        $REPORT_DIR \
+        "check_design_postcompile.rpt"]
+
+
+check_timing \
+    > [file join \
+        $REPORT_DIR \
+        "check_timing_postcompile.rpt"]
+
+
+# =============================================================================
+# Reports
+# =============================================================================
+
+puts ""
+puts "INFO: Writing reports..."
+
+
+# -----------------------------------------------------------------------------
+# Area
+# -----------------------------------------------------------------------------
+
+report_area \
+    -hierarchy \
+    > [file join \
+        $REPORT_DIR \
+        "report.area"]
+
+
+# -----------------------------------------------------------------------------
+# Essential timing reports: setup and hold only.
+# Keep full timing paths and slack; omit capacitance/transition/net columns.
+# -----------------------------------------------------------------------------
+
+report_timing -delay_type max -max_paths 20 \
+    > [file join $REPORT_DIR "report.timing_setup"]
+
+report_timing -delay_type min -max_paths 20 \
+    > [file join $REPORT_DIR "report.timing_hold"]
+
+# Electrical DRC (max capacitance, transition, fanout) and leakage reports
+# are not generated by default for the TKVMS coursework. This is a reporting
+# decision only: DC continues to enforce the original library/SDC constraints.
+# Native tool messages may still show violations; they are not suppressed.
+
+# Optional full QoR report (can include electrical DRC summary).
+if {[env_or_default REPORT_QOR 0] eq "1"} {
+    report_qor > [file join $REPORT_DIR "report.qor"]
+}
+
+# Optional preliminary power estimate; no SAIF/VCD activity was supplied.
+if {[env_or_default REPORT_POWER 0] eq "1"} {
+    if {[llength [info commands report_power]] > 0} {
+        if {[catch {
+            report_power > [file join $REPORT_DIR "report.power"]
+        } POWER_ERR]} {
+            puts "WARNING: report_power failed: $POWER_ERR"
+        }
+    } else {
+        puts "WARNING: report_power is unavailable."
+    }
+}
+
+
+# =============================================================================
+# Output files
+# =============================================================================
+
+puts ""
+puts "INFO: Writing synthesized outputs..."
+
+
+# -----------------------------------------------------------------------------
+# DDC
+# -----------------------------------------------------------------------------
+
+write \
+    -format ddc \
+    -hierarchy \
+    -output \
+    [file join \
+        $OUTPUT_DIR \
+        "aes_top_synth.ddc"]
+
+
+# -----------------------------------------------------------------------------
+# Gate-level Verilog
+# -----------------------------------------------------------------------------
+
+write \
+    -format verilog \
+    -hierarchy \
+    -output \
+    [file join \
+        $OUTPUT_DIR \
+        "aes_top_synth.netlist.v"]
+
+
+# -----------------------------------------------------------------------------
+# SDC
+# -----------------------------------------------------------------------------
+
+write_sdc \
+    [file join \
+        $OUTPUT_DIR \
+        "aes_top_synth.sdc"]
+
+
+# -----------------------------------------------------------------------------
+# SDF
+# -----------------------------------------------------------------------------
+
+if {[llength [info commands write_sdf]] > 0} {
+
+    if {[catch {
+
+        write_sdf \
+            [file join \
+                $OUTPUT_DIR \
+                "aes_top_synth.sdf"]
+
+    } SDF_ERR]} {
+
+        puts ""
+        puts "WARNING: write_sdf failed:"
+        puts $SDF_ERR
+    }
+}
+
+
+# =============================================================================
+# Final status
+# =============================================================================
+
+if {$USED_COMPILE_ULTRA} {
+
+    set SYNTH_ENGINE "compile_ultra"
+
+} else {
+
+    set SYNTH_ENGINE "compile"
+}
+
+
+puts ""
+puts "======================================================================"
+puts " SYNTHESIS COMPLETED - REVIEW TIMING AND DESIGN CHECKS"
+puts "======================================================================"
+puts " Top        : $DESIGN_NAME"
+puts " Technology : 45 nm"
+puts " Engine     : $SYNTH_ENGINE"
+puts " Library    : $LIB_DB"
+puts " Period     : $CLOCK_PERIOD_NS ns"
+puts " Frequency  : $CLOCK_FREQ_MHZ MHz"
+puts " Reports    : $REPORT_DIR"
+puts " Outputs    : $OUTPUT_DIR"
+puts ""
+puts " Essential reports:"
+puts "   libraries_loaded.rpt"
+puts "   check_design_precompile.rpt"
+puts "   check_timing_precompile.rpt"
+puts "   check_design_postcompile.rpt"
+puts "   check_timing_postcompile.rpt"
+puts "   report.area"
+puts "   report.timing_setup"
+puts "   report.timing_hold"
+puts " Optional reports: REPORT_QOR=1, REPORT_POWER=1"
+puts " TKVMS: review setup/hold and design integrity before handoff."
+puts " Electrical/leakage constraints are unchanged; no sign-off claim."
+puts " Existing reports from older runs are not deleted."
+puts "======================================================================"
+
+
+quit

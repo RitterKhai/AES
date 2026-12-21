@@ -1,0 +1,29 @@
+# Extract routing and compare standard-cell pins. This is the LVS BOX scope
+# of the Nangate45 lab, with cell masters treated as interface boxes.
+require 'json'
+source($input, $topcell)
+report_lvs($report)
+schematic($schematic)
+deep
+threads(4)
+verbose(true)
+
+metals = (1..10).map do |n|
+  number = 9 + 2 * n
+  metal = polygons(number, 0)
+  connect(metal, labels(number, 1))
+  metal
+end
+(0...9).each do |n|
+  via = polygons(12 + 2 * n, 0)
+  connect(metals[n], via)
+  connect(via, metals[n + 1])
+end
+
+masters = JSON.parse(File.read($assembly)).fetch('masters')
+masters.each { |master| blank_circuit(master) }
+netlist.make_top_level_pins
+align
+matched = compare
+flag_missing_ports
+File.write($status, matched ? "MATCH\n" : "MISMATCH\n")

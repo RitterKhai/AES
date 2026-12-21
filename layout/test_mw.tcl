@@ -1,0 +1,2 @@
+puts "MILKYWAY_STARTUP_PASS"
+exit

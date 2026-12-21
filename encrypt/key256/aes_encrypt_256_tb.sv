@@ -1,0 +1,139 @@
+// ---------------------------------------------------------------------------
+// Self-checking testbench for aes_encrypt_256 (clocked, valid/ready streaming).
+//
+// Oracle: verif/aes_ref_pkg.sv (behavioural AES model with an algebraically
+// generated S-box).
+//
+// Every in-flight transaction is checked every cycle: the ciphertext, all 14
+// round keys and all 14 intermediate round states, via hierarchical references
+// into the core's internal rnd_pipe/rk_pipe/valid_pipe arrays, one level
+// below the aes_top wrapper at dut.g_core.u_core -- see
+// verif/tb_common.svh for the shared streaming driver + shadow-pipeline checker.
+//
+// Build and run with verif/run.sh, or by hand. Note that ALL six variant
+// directories have to be on the command line, not just this one: the whitebox
+// path dut.g_core.u_core resolves against the LAST arm of aes_top's
+// case-generate, so aes_decrypt_256 must be present even in an encrypt build.
+//   $ verilator --binary -CFLAGS -O2 +incdir+verif \
+//       --top-module aes_encrypt_256_tb verif/aes_ref_pkg.sv aes_top.sv \
+//       $(ls encrypt/key*/*.sv decrypt/key*/*.sv | grep -v '_tb\.sv$') \
+//       encrypt/key256/aes_encrypt_256_tb.sv
+//   $ ./obj_dir/Vaes_encrypt_256_tb +NRAND=200000
+// ---------------------------------------------------------------------------
+
+module aes_encrypt_256_tb;
+
+  import aes_ref_pkg::*;
+
+  localparam int    KEYW = 256;
+  localparam int    NR   = 14;
+  localparam string NAME = "encrypt/key256 (aes_encrypt_256)";
+
+  logic            clk, rst_n;
+  logic            in_valid;
+  wire             in_ready;
+  logic [KEYW-1:0] in_key;
+  logic [127:0]    in_data;
+  wire             out_valid;
+  logic            out_ready;
+  wire  [127:0]    out_data;
+  wire  [127:0]    out_echo_data;
+  wire  [KEYW-1:0] out_echo_key;
+
+  // The DUT is the parameterized wrapper, not the core directly, so the
+  // wrapper's selection logic and port mapping are covered by this whole
+  // regression rather than needing a separate testbench of their own.
+  aes_top #(.MODE("ENCRYPT"), .KEY_BITS(KEYW)) dut (
+    .clk          (clk),
+    .rst_n        (rst_n),
+    .in_valid     (in_valid),      .in_ready (in_ready),
+    .in_data      (in_data),       .in_key   (in_key),
+    .out_valid    (out_valid),     .out_ready(out_ready),
+    .out_data     (out_data),
+    .out_echo_data(out_echo_data), .out_echo_key(out_echo_key)
+  );
+
+`include "tb_common.svh"
+
+  int unsigned mark;
+  logic [KEYW-1:0] k;
+  logic [127:0]    b;
+  logic [63:0]     r;
+
+  initial begin
+    void'($value$plusargs("NRAND=%d", nrand));
+    $display("=== %s : KEYW=%0d Nr=%0d ===", NAME, KEYW, NR);
+    do_reset();
+
+    // ---- 1. known-answer tests, full throughput -------------------------
+    mark = errors;
+    bp_enable = 1'b0;
+    push_xact(256'h603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4,
+              128'h6bc1bee22e409f96e93d7e117393172a, "[NIST SP800-38A pt=6bc1bee2...]");
+    push_xact(256'h603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4,
+              128'hae2d8a571e03ac9c9eb76fac45af8e51, "[NIST SP800-38A pt=ae2d8a57...]");
+    push_xact(256'h603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4,
+              128'h30c81c46a35ce411e5fbc1191a0a52ef, "[NIST SP800-38A pt=30c81c46...]");
+    push_xact(256'h603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4,
+              128'hf69f2445df4f9b17ad2b417be66c3710, "[NIST SP800-38A pt=f69f2445...]");
+    wait_drain();
+    report_section("directed KATs (NIST SP800-38A)", mark);
+
+    // ---- 1b. FIPS-197 Appendix A.3 key schedule, pinned literal ----------
+    mark = errors;
+    begin
+      xact_t           pin;
+      logic [KEYW-1:0] pin_key;
+      logic [127:0]    pin_pt;
+      pin_key = 256'h603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4;
+      pin_pt  = 128'd0;
+      pin.rk  = key_expand(256'(pin_key), KEYW);
+      ref_encrypt(256'(pin_key), KEYW, pin_pt, pin.rnd, pin.result);
+      pin.rk[1]  = 128'h1f352c073b6108d72d9810a30914dff4;   // FIPS-197 App.A.3
+      pin.rk[14] = 128'hfe4890d1e6188d0b046df344706c631e;
+      pin.ctx    = "[FIPS-197 App.A.3 pinned]";
+      push_xact_raw(pin_key, pin_pt, pin, pin.ctx);
+    end
+    wait_drain();
+    report_section("FIPS-197 App.A.3 key schedule", mark);
+
+    // ---- 2. corner cases and single-bit walks, sparse input + backpressure ----
+    mark = errors;
+    bp_enable = 1'b1;
+    push_xact({KEYW{1'b0}}, 128'd0,      "[corner all-zero]");
+    push_xact({KEYW{1'b1}}, {128{1'b1}}, "[corner all-ones]");
+    push_xact({KEYW{1'b0}}, {128{1'b1}}, "[corner key0-data-ff]");
+    push_xact({KEYW{1'b1}}, 128'd0,      "[corner keyff-data0]");
+    for (int i = 0; i < KEYW; i++) begin
+      k = {KEYW{1'b0}}; k[KEYW-1-i] = 1'b1;
+      push_xact(k, 128'd0, $sformatf("[keybit %0d]", i));
+    end
+    for (int i = 0; i < 128; i++) begin
+      b = 128'd0; b[127-i] = 1'b1;
+      push_xact({KEYW{1'b0}}, b, $sformatf("[databit %0d]", i));
+    end
+    wait_drain();
+    report_section("corner + single-bit-walk vectors", mark);
+
+    // ---- 3. randomized, full throughput (many different keys in flight) ----
+    mark = errors;
+    bp_enable = 1'b0;
+    for (int unsigned n = 0; n < nrand; n++) begin
+      for (int i = 0; i < KEYW/8; i += 8) begin
+        r = rnd64();
+        for (int j = 0; j < 8; j++) k[KEYW-1-8*(i+j) -: 8] = r[8*j +: 8];
+      end
+      for (int i = 0; i < 16; i += 8) begin
+        r = rnd64();
+        for (int j = 0; j < 8; j++) b[127-8*(i+j) -: 8] = r[8*j +: 8];
+      end
+      push_xact(k, b, $sformatf("[rand n=%0d key=%064h blk=%032h]", n, k, b));
+      if (errors > MAX_REPORT) break;
+    end
+    wait_drain();
+    report_section($sformatf("randomized vectors (%0d)", nrand), mark);
+
+    finish_up(NAME);
+  end
+
+endmodule
